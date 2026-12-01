@@ -1,10 +1,11 @@
+# .github/workflows/update.yml
 name: Update Kinopoisk
 on:
   schedule: [{cron: "0 5 * * *"}]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -15,12 +16,20 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with: {python-version: "3.12"}
       - run: pip install requests beautifulsoup4
-      - run: python kp_parser.py --out site/kp.json
+      - run: python kp_parser.py --out site/kp.json --cache cache/details.json --delay 0.5 --max-details 600
+      - name: Сохранить кэш описаний
+        run: |
+          git config user.name  "kp-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add cache/details.json
+          git commit -m "cache: film details" || echo "no changes"
+          git push
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with: {path: site}
@@ -32,7 +41,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Страховка от гонки артефактов (можно убрать)
+      - name: Страховка от гонки артефактов
         run: sleep 10
       - id: deployment
         uses: actions/deploy-pages@v5
