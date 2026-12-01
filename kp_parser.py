@@ -1,36 +1,45 @@
-# kp_parser.py   →   pip install requests beautifulsoup4
+# kp_parser.py  —  просмотренные + «Буду смотреть» + описания фильмов
+# pip install requests beautifulsoup4
 import argparse, json, os, re, time
 from datetime import datetime, timezone
 import requests
 from bs4 import BeautifulSoup
 
-POSTER_SIZE = "268x402"          # или "536x804" для ретины
+POSTER_SIZE = "268x402"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
 
 def make_session():
     s = requests.Session()
     s.headers.update({"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9"})
     return s
 
+
 def fetch(s, url, tries=3):
     for attempt in range(tries):
-        r = s.get(url, timeout=30)
-        # антибот-заглушка Яндекса вместо контента
-        if "var it = " in r.text and len(r.text) < 20000:
-            m = re.search(r"var it = (\{.*?\});", r.text, re.S)
-            install = json.loads(m.group(1).encode().decode("unicode_escape"))["host"]
-            s.get(install, timeout=30)          # забираем cookies
+        try:
             r = s.get(url, timeout=30)
-        if r.ok and ("/film/" in r.text or "/series/" in r.text):
-            return r.text
+            if "var it = " in r.text and len(r.text) < 20000:
+                m = re.search(r"var it = (\{.*?\});", r.text, re.S)
+                install = json.loads(m.group(1).encode().decode("unicode_escape"))["host"]
+                s.get(install, timeout=30)
+                r = s.get(url, timeout=30)
+            if r.ok and ("/film/" in r.text or "/series/" in r.text):
+                return r.text
+        except Exception as e:
+            print("fetch error", url, e)
         time.sleep(2 + attempt * 3)
     raise RuntimeError("Не удалось получить " + url)
 
-def parse_page(html):
+
+def clean(t):
+    return re.sub(r"\s+", " ", t or "").strip()
+
+
+def parse_list_page(html):
     soup = BeautifulSoup(html, "html.parser")
     items = []
-    # опираемся на структуру, а не на хеши CSS-классов (они меняются при каждом релизе КП)
     for a in soup.select('a[href^="/film/"], a[href^="/series/"]'):
         img = a.find("img")
         if not img:
@@ -40,7 +49,8 @@ def parse_page(html):
         for sp in a.parent.find_all("span"):
             t = sp.get_text(strip=True)
             if t.isdigit():
-                rating = int(t); break
+                rating = int(t)
+                break
         cap = a.parent.find_next_sibling("a")
         title = (cap.select_one('[class*="title"]').get_text(strip=True)
                  if cap and cap.select_one('[class*="title"]') else img.get("alt", ""))
@@ -55,34 +65,233 @@ def parse_page(html):
             "poster": "https://avatars.mds.yandex.net/" + re.sub(r"/\d+x\d+$", "/" + POSTER_SIZE, path),
         })
     counts = [int(x) for x in re.findall(r">(\d+)\s+фильмов<", html)]
-    pages  = [int(x) for x in re.findall(r"\?page=(\d+)\"", html)]
+    pages = [int(x) for x in re.findall(r"\?page=(\d+)\"", html)]
     return items, max(counts or [0]), max(pages or [1])
+
+
+def crawl_list(s, base, delay, drop_rating=False):
+    first, total, pages = parse_list_page(fetch(s, base))
+    seen = {(i["type"], i["id"]): i for i in first}
+    for p in range(2, pages + 1):
+        time.sleep(delay)
+        got, _, _ = parse_list_page(fetch(s, base + f"?page={p}"))
+        for i in got:
+            seen.setdefault((i["type"], i["id"]), i)
+        print(f"  страница {p}/{pages}: {len(got)}")
+    out = list(seen.values())
+    if drop_rating:
+        for i in out:
+            i["rating"] = None
+    print(f"  итого {len(out)} из {total}")
+    return out, total
+
+
+LABELS = {
+    "Год производства": "year_raw", "Страна": "country", "Жанр": "genre",
+    "Время": "duration_raw", "Возраст": "age", "Режиссер": "director",
+}
+
+
+def info_table(soup):
+    out = {}
+    for el in soup.find_all(["div", "span", "li", "td"]):
+        t = el.get_text(strip=True)
+        if t in LABELS and LABELS[t] not in out and el.parent is not None:
+            txt = clean(el.parent.get_text(" ", strip=True))
+            val = clean(txt.replace(t, "", 1)).strip(" :—-")
+            if val and len(val) < 220:
+                out[LABELS[t]] = val
+    return out
+
+
+def minutes(text):
+    h = re.search(r"(\d+)\s*ч", text or "")
+    m = re.search(r"(\d+)\s*мин", text or "")
+    total = (int(h.group(1)) * 60 if h else 0) + (int(m.group(1)) if m else 0)
+    if not total:
+        d = re.search(r"^(\d+)$", (text or "").strip())
+        if d:
+            total = int(d.group(1))
+    return total or None
+
+
+def parse_details(html):
+    soup = BeautifulSoup(html, "html.parser")
+    out = {}
+
+    ld = {}
+    for sc in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        try:
+            data = json.loads(sc.string or sc.get_text() or "{}")
+        except Exception:
+            continue
+        pool = data if isinstance(data, list) else [data]
+        if isinstance(data, dict) and isinstance(data.get("@graph"), list):
+            pool = pool + data["@graph"]
+        for obj in pool:
+            if isinstance(obj, dict) and str(obj.get("@type", "")).lower() in (
+                    "movie", "tvseries", "creativework", "videoobject", "tvepisode"):
+                ld = obj
+                break
+        if ld:
+            break
+
+    if ld:
+        out["title_orig"] = clean(ld.get("alternateName"))
+        out["description"] = clean(ld.get("description"))
+        out["age"] = clean(ld.get("contentRating"))
+        dm = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?", ld.get("duration") or "")
+        if dm and (dm.group(1) or dm.group(2)):
+            out["duration_min"] = int(dm.group(1) or 0) * 60 + int(dm.group(2) or 0)
+        ar = ld.get("aggregateRating") or {}
+        if isinstance(ar, dict) and ar.get("ratingValue"):
+            try:
+                out["kp_rating"] = round(float(str(ar["ratingValue"]).replace(",", ".")), 1)
+            except Exception:
+                pass
+        g = ld.get("genre")
+        if isinstance(g, list):
+            out["genre"] = ", ".join([str(x) for x in g])
+        elif isinstance(g, str):
+            out["genre"] = g
+
+    for sel in ('[class*="shortDescription"]', '[class*="tagline"]',
+                '[data-tid*="short-description"]', '[class*="styles_topText"]'):
+        el = soup.select_one(sel)
+        if el:
+            txt = clean(el.get_text(" ", strip=True))
+            if 25 <= len(txt) <= 420:
+                out["description"] = txt
+                break
+
+    if not out.get("description"):
+        for sel in ('[itemprop="description"]', '[class*="synopsis"]',
+                    '[class*="styles_paragraph"]', '[class*="film-synopsis"]'):
+            el = soup.select_one(sel)
+            if el:
+                txt = clean(el.get_text(" ", strip=True))
+                if len(txt) > 40:
+                    out["description"] = txt[:700]
+                    break
+
+    if not out.get("description"):
+        for attrs in ({"property": "og:description"}, {"name": "description"}):
+            el = soup.find("meta", attrs=attrs)
+            if el and el.get("content"):
+                out["description"] = clean(el["content"])[:700]
+                break
+
+    if not out.get("title_orig"):
+        for sel in ('[class*="originalTitle"]', '[class*="styles_original"]',
+                    '[itemprop="alternativeHeadline"]'):
+            el = soup.select_one(sel)
+            if el:
+                txt = clean(el.get_text(" ", strip=True))
+                if txt and len(txt) < 160:
+                    out["title_orig"] = txt
+                    break
+
+    table = info_table(soup)
+    for k in ("country", "genre", "director"):
+        if not out.get(k) and table.get(k):
+            out[k] = table[k]
+    if not out.get("age") and table.get("age"):
+        am = re.search(r"\d{1,2}\+", table["age"])
+        if am:
+            out["age"] = am.group(0)
+    if not out.get("duration_min") and table.get("duration_raw"):
+        out["duration_min"] = minutes(table["duration_raw"])
+
+    if not out.get("age"):
+        for sel in ('[class*="styles_age"]', '[class*="restriction"]', '[class*="ageRating"]'):
+            el = soup.select_one(sel)
+            if el:
+                am = re.search(r"\d{1,2}\+", el.get_text(" ", strip=True))
+                if am:
+                    out["age"] = am.group(0)
+                    break
+
+    if not out.get("kp_rating"):
+        el = soup.select_one('[itemprop="ratingValue"], [class*="styles_ratingValue"], [class*="ratingValue"]')
+        if el:
+            rm = re.search(r"\d[.,]\d", el.get_text(" ", strip=True))
+            if rm:
+                out["kp_rating"] = round(float(rm.group(0).replace(",", ".")), 1)
+
+    return {k: v for k, v in out.items() if v}
+
+
+def load_cache(path):
+    if os.path.exists(path):
+        try:
+            return json.load(open(path, encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_cache(path, cache):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    json.dump(cache, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--alias", default="alexsofari")
-    ap.add_argument("--out", default="docs/kp.json")
-    ap.add_argument("--delay", type=float, default=0.7)
-    ap.add_argument("--limit", type=int, default=0)   # 0 = выгрузить все 759
+    ap.add_argument("--out", default="site/kp.json")
+    ap.add_argument("--cache", default="cache/details.json")
+    ap.add_argument("--delay", type=float, default=0.5)
+    ap.add_argument("--max-details", type=int, default=600)
+    ap.add_argument("--refresh-details", action="store_true")
     a = ap.parse_args()
 
-    base = f"https://www.kinopoisk.ru/user/{a.alias}/movies/voted-watched/"
     s = make_session()
-    first, total, pages = parse_page(fetch(s, base))
-    seen = {(i["type"], i["id"]): i for i in first}
-    for p in range(2, pages + 1):
-        time.sleep(a.delay)
-        got, _, _ = parse_page(fetch(s, base + f"?page={p}"))
-        for i in got:
-            seen.setdefault((i["type"], i["id"]), i)
-        print(f"страница {p}/{pages}: {len(got)}")
+    root_url = f"https://www.kinopoisk.ru/user/{a.alias}/movies/"
 
-    data = {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "profile": f"https://www.kinopoisk.ru/user/{a.alias}/",
-            "watched_total": total,
-            "items": list(seen.values())[: a.limit or None]}
+    print("Просмотренные:")
+    watched, wtotal = crawl_list(s, root_url + "voted-watched/", a.delay)
+    time.sleep(a.delay)
+    print("Буду смотреть:")
+    planned, ptotal = crawl_list(s, root_url + "planned-to-watch/", a.delay, drop_rating=True)
+
+    cache = load_cache(a.cache)
+    fetched = 0
+    for idx, m in enumerate(planned):
+        key = f"{m['type']}:{m['id']}"
+        d = cache.get(key)
+        if d is None or a.refresh_details:
+            if fetched >= a.max_details:
+                d = d or {}
+            else:
+                try:
+                    time.sleep(a.delay)
+                    d = parse_details(fetch(s, m["url"]))
+                    fetched += 1
+                except Exception as e:
+                    print("  описание не получено:", key, e)
+                    d = d or {}
+                d["ts"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                cache[key] = d
+                if fetched % 25 == 0:
+                    save_cache(a.cache, cache)
+                    print(f"  описаний получено: {fetched}")
+        for k, v in (d or {}).items():
+            if k != "ts" and v:
+                m[k] = v
+    save_cache(a.cache, cache)
+    print("Новых описаний:", fetched, "| в кэше:", len(cache))
+
+    data = {
+        "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "profile": f"https://www.kinopoisk.ru/user/{a.alias}/",
+        "watched_total": wtotal or len(watched),
+        "planned_total": ptotal or len(planned),
+        "items": watched,
+        "planned": planned,
+    }
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     json.dump(data, open(a.out, "w", encoding="utf-8"), ensure_ascii=False)
-    print("Сохранено", len(data["items"]), "из", total, "→", a.out)
+    print("Сохранено:", a.out, "| просмотрено", len(watched), "| в планах", len(planned))
+
 
 main()
