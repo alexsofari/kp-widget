@@ -37,6 +37,16 @@ def clean(t):
     return re.sub(r"\s+", " ", t or "").strip()
 
 
+def extract_total(html):
+    """Счётчик вкладки «Все»: 761 фильм / 760 фильмов / 415 фильмов / 1 234 фильма."""
+    vals = []
+    for m in re.finditer(r">\s*([\d\s\u00a0\u202f]+)\s*фильм[а-яё]*\s*<", html, re.I):
+        raw = re.sub(r"[\s\u00a0\u202f]", "", m.group(1))
+        if raw.isdigit():
+            vals.append(int(raw))
+    return max(vals) if vals else 0
+
+
 def parse_list_page(html):
     soup = BeautifulSoup(html, "html.parser")
     items = []
@@ -64,9 +74,8 @@ def parse_list_page(html):
             "url": f"https://www.kinopoisk.ru/{kind}/{fid}/",
             "poster": "https://avatars.mds.yandex.net/" + re.sub(r"/\d+x\d+$", "/" + POSTER_SIZE, path),
         })
-    counts = [int(x) for x in re.findall(r">(\d+)\s+фильмов<", html)]
     pages = [int(x) for x in re.findall(r"\?page=(\d+)\"", html)]
-    return items, max(counts or [0]), max(pages or [1])
+    return items, extract_total(html), max(pages or [1])
 
 
 def crawl_list(s, base, delay, drop_rating=False):
@@ -74,7 +83,8 @@ def crawl_list(s, base, delay, drop_rating=False):
     seen = {(i["type"], i["id"]): i for i in first}
     for p in range(2, pages + 1):
         time.sleep(delay)
-        got, _, _ = parse_list_page(fetch(s, base + f"?page={p}"))
+        got, page_total, _ = parse_list_page(fetch(s, base + f"?page={p}"))
+        total = max(total, page_total)
         for i in got:
             seen.setdefault((i["type"], i["id"]), i)
         print(f"  страница {p}/{pages}: {len(got)}")
@@ -82,7 +92,8 @@ def crawl_list(s, base, delay, drop_rating=False):
     if drop_rating:
         for i in out:
             i["rating"] = None
-    print(f"  итого {len(out)} из {total}")
+    total = max(total, len(out))
+    print(f"  итого {len(out)} | счётчик {total}")
     return out, total
 
 
@@ -256,7 +267,7 @@ def main():
 
     cache = load_cache(a.cache)
     fetched = 0
-    for idx, m in enumerate(planned):
+    for m in planned:
         key = f"{m['type']}:{m['id']}"
         d = cache.get(key)
         if d is None or a.refresh_details:
@@ -284,14 +295,14 @@ def main():
     data = {
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "profile": f"https://www.kinopoisk.ru/user/{a.alias}/",
-        "watched_total": wtotal or len(watched),
-        "planned_total": ptotal or len(planned),
+        "watched_total": max(wtotal, len(watched)),
+        "planned_total": max(ptotal, len(planned)),
         "items": watched,
         "planned": planned,
     }
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     json.dump(data, open(a.out, "w", encoding="utf-8"), ensure_ascii=False)
-    print("Сохранено:", a.out, "| просмотрено", len(watched), "| в планах", len(planned))
+    print("Сохранено:", a.out, "| просмотрено", data["watched_total"], "| в планах", data["planned_total"])
 
 
 main()
