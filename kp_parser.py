@@ -9,6 +9,21 @@ POSTER_SIZE = "268x402"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
+AGE_RE = re.compile(r"(\d{1,2})\s*\+")
+MPAA_RE = re.compile(r"\b(NC-17|PG-13|PG|G|R)\b")
+
+
+def ru_age(text):
+    """Только российское возрастное ограничение вида 16+, а не MPAA PG-13."""
+    if not text:
+        return None
+    m = AGE_RE.search(str(text))
+    if m:
+        n = int(m.group(1))
+        if 0 <= n <= 21:
+            return str(n) + "+"
+    return None
+
 
 def make_session():
     s = requests.Session()
@@ -99,7 +114,8 @@ def crawl_list(s, base, delay, drop_rating=False):
 
 LABELS = {
     "Год производства": "year_raw", "Страна": "country", "Жанр": "genre",
-    "Время": "duration_raw", "Возраст": "age", "Режиссер": "director",
+    "Время": "duration_raw", "Возраст": "age_raw", "Режиссер": "director",
+    "Рейтинг MPAA": "mpaa_raw",
 }
 
 
@@ -150,7 +166,14 @@ def parse_details(html):
     if ld:
         out["title_orig"] = clean(ld.get("alternateName"))
         out["description"] = clean(ld.get("description"))
-        out["age"] = clean(ld.get("contentRating"))
+        cr = clean(ld.get("contentRating"))
+        a = ru_age(cr)
+        if a:
+            out["age"] = a
+        elif cr:
+            mm = MPAA_RE.search(cr)
+            if mm:
+                out["mpaa"] = mm.group(1)
         dm = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?", ld.get("duration") or "")
         if dm and (dm.group(1) or dm.group(2)):
             out["duration_min"] = int(dm.group(1) or 0) * 60 + int(dm.group(2) or 0)
@@ -206,29 +229,37 @@ def parse_details(html):
     for k in ("country", "genre", "director"):
         if not out.get(k) and table.get(k):
             out[k] = table[k]
-    if not out.get("age") and table.get("age"):
-        am = re.search(r"\d{1,2}\+", table["age"])
-        if am:
-            out["age"] = am.group(0)
     if not out.get("duration_min") and table.get("duration_raw"):
         out["duration_min"] = minutes(table["duration_raw"])
+    if not out.get("mpaa"):
+        mm = MPAA_RE.search(table.get("mpaa_raw") or "")
+        if mm:
+            out["mpaa"] = mm.group(1)
 
-    if not out.get("age"):
-        for sel in ('[class*="styles_age"]', '[class*="restriction"]', '[class*="ageRating"]'):
+    # возраст: российский рейтинг со страницы важнее JSON-LD / MPAA
+    age = ru_age(table.get("age_raw"))
+    if not age:
+        for sel in ('[class*="styles_age"]', '[class*="ageRating"]',
+                    '[class*="restriction"]', '[class*="styles_restriction"]'):
             el = soup.select_one(sel)
             if el:
-                am = re.search(r"\d{1,2}\+", el.get_text(" ", strip=True))
-                if am:
-                    out["age"] = am.group(0)
+                age = ru_age(el.get_text(" ", strip=True))
+                if age:
                     break
+    if not age:
+        age = out.get("age")
+    if not age:
+        for el in soup.find_all(["span", "div", "a"], limit=4000):
+            t = el.get_text(strip=True)
+            if t and len(t) <= 4 and re.fullmatch(r"\d{1,2}\+", t):
+                age = t
+                break
+    if age:
+        out["age"] = age
+    else:
+        out.pop("age", None)
 
-    if not out.get("kp_rating"):
-        el = soup.select_one('[itemprop="ratingValue"], [class*="styles_ratingValue"], [class*="ratingValue"]')
-        if el:
-            rm = re.search(r"\d[.,]\d", el.get_text(" ", strip=True))
-            if rm:
-                out["kp_rating"] = round(float(rm.group(0).replace(",", ".")), 1)
-
+    out["age_checked"] = 1
     return {k: v for k, v in out.items() if v}
 
 
@@ -267,17 +298,22 @@ def main():
 
     cache = load_cache(a.cache)
     fetched = 0
+    healed = 0
     for m in planned:
         key = f"{m['type']}:{m['id']}"
         d = cache.get(key)
-        if d is None or a.refresh_details:
+        stale = d is not None and not d.get("age_checked")
+        if d is None or a.refresh_details or stale:
             if fetched >= a.max_details:
                 d = d or {}
             else:
                 try:
                     time.sleep(a.delay)
                     d = parse_details(fetch(s, m["url"]))
+                    d["age_checked"] = 1
                     fetched += 1
+                    if stale:
+                        healed += 1
                 except Exception as e:
                     print("  описание не получено:", key, e)
                     d = d or {}
@@ -287,10 +323,12 @@ def main():
                     save_cache(a.cache, cache)
                     print(f"  описаний получено: {fetched}")
         for k, v in (d or {}).items():
-            if k != "ts" and v:
+            if k not in ("ts", "age_checked") and v:
                 m[k] = v
+        if m.get("age") and not ru_age(m["age"]):
+            m.pop("age", None)
     save_cache(a.cache, cache)
-    print("Новых описаний:", fetched, "| в кэше:", len(cache))
+    print("Новых описаний:", fetched, "| исправлено возрастов:", healed, "| в кэше:", len(cache))
 
     data = {
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
